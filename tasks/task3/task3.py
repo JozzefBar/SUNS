@@ -24,6 +24,7 @@ from sklearn.svm import SVR
 from threadpoolctl import threadpool_limits
 
 
+
 # 1. Priprava dat
 
 
@@ -310,13 +311,13 @@ def train_cnn(settings, loaders, y_mean, y_std, checkpoint):
     return network, pd.DataFrame(history), best_epoch
 
 
-def plot_history(history, best_epoch, settings, filename, title):
+def plot_history(history, best_epoch, settings, filename, title, ylabel="MSE (kcal²)"):
     fig, ax = plt.subplots(figsize=(9, 4.5))
     ax.plot(history["epoch"], history["train_mse"], label="trénovacia")
     ax.plot(history["epoch"], history["val_mse"], label="validačná")
     ax.axvline(best_epoch, color="gray", linestyle="--", label=f"najlepšia epocha ({best_epoch})")
     ax.set_xlabel("epocha")
-    ax.set_ylabel("MSE (kcal²)")
+    ax.set_ylabel(ylabel)
     ax.set_ylim(0, history[["train_mse", "val_mse"]].iloc[1:].max().max() * 1.05)
     ax.legend()
     add_title(fig, title, settings)
@@ -328,12 +329,13 @@ def plot_predictions(results, filename, title, subtitle):
     # results: [(nazov mnoziny, skutocne, predikovane)], vlavo predikcia vs skutocnost, v strede rezidualy, vpravo histogram
     fig, axes = plt.subplots(len(results), 3, figsize=(15, 4.3 * len(results)))
     limit = max(max(y.max(), p.max()) for _, y, p in results) * 1.05
+    low = min(0, min(p.min() for _, _, p in results))   # aby boli vidno aj pripadne zaporne predikcie
     for row, (name, y, prediction) in zip(axes, results):
         residuals = y - prediction
         row[0].scatter(y, prediction, s=5, alpha=0.4)
-        row[0].plot([0, limit], [0, limit], color="red", linestyle="--")
-        row[0].set_xlim(0, limit)
-        row[0].set_ylim(0, limit)
+        row[0].plot([low, limit], [low, limit], color="red", linestyle="--")
+        row[0].set_xlim(low, limit)
+        row[0].set_ylim(low, limit)
         row[0].set_xlabel("skutočné kalórie (kcal)")
         row[0].set_ylabel("predikované kalórie (kcal)")
         row[0].set_title(f"{name}: predikcia vs skutočnosť, R² {r2_score(y, prediction):.3f}")
@@ -382,6 +384,7 @@ def cnn_experiments():
     network, history, best_epoch, loaders = runs[best]
     settings = describe(EXPERIMENTS[best])
     print("najlepsia:", best + 1, settings)
+    (CHECKPOINT_DIR / "best.txt").write_text(str(best + 1))   # cislo najlepsej siete pre nepovinne ulohy
     plot_history(history, best_epoch, settings, "cnn_history.png",
                  f"Priebeh trénovania najlepšej CNN (ReduceLROnPlateau, EarlyStopping s patience {PATIENCE})")
     results = [(name, y[part], predict(network, loaders[key]) * y_std + y_mean)
@@ -397,6 +400,8 @@ def cnn_experiments():
 
 
 FEATURES_FILE = DATA_DIR / "features.pkl"
+VIT_FEATURES_FILE = DATA_DIR / "features_vit.pkl"
+VIT_PAD_FEATURES_FILE = DATA_DIR / "features_vit_pad.pkl"
 # ImageNet normalizacia, s takymi vstupmi sa siet trenovala
 IMAGENET_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
 IMAGENET_STD = torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
@@ -418,8 +423,10 @@ def compare_parameters():
     for name, build in CANDIDATES.items():
         model = build(weights=None)
         head = model.fc if hasattr(model, "fc") else model.classifier
+        # presnost na ImageNet podla dokumentacie vah v torchvision
+        top1 = models.get_model_weights(build).IMAGENET1K_V1.meta["_metrics"]["ImageNet-1K"]["acc@1"]
         rows.append({"siet": name, "parametre (mil.)": sum(p.numel() for p in model.parameters()) / 1e6,
-                     "z toho klasifikator": sum(p.numel() for p in head.parameters()) / 1e6})
+                     "z toho klasifikator": sum(p.numel() for p in head.parameters()) / 1e6, "ImageNet top-1 (%)": top1})
     print(pd.DataFrame(rows).round(2).to_string(index=False))
 
 
@@ -430,39 +437,47 @@ def build_extractor():
     return model.eval().to(DEVICE)
 
 
-def load_batch(names):
-    images = [np.asarray(Image.open(DATA_DIR / name).convert("RGB").resize((INPUT_WIDTH, INPUT_HEIGHT), Image.BILINEAR))
-              for name in names]
+def pad_to_square(image):
+    # 640x480 doplnim hore a dole ciernymi pasmi na 640x640, pomer stran po zmenseni ostane
+    square = Image.new("RGB", (max(image.size),) * 2)
+    square.paste(image, ((square.width - image.width) // 2, (square.height - image.height) // 2))
+    return square
+
+
+def load_batch(names, width, height, pad=False):
+    images = [Image.open(DATA_DIR / name).convert("RGB") for name in names]
+    if pad:
+        images = [pad_to_square(image) for image in images]
+    images = [np.asarray(image.resize((width, height), Image.BILINEAR)) for image in images]
     batch = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
     return (batch - IMAGENET_MEAN) / IMAGENET_STD
 
 
-def extract_features(batch_size=32):
+def extract_features(model, width, height, path, pad=False, batch_size=32):
     df = pd.read_csv(DATA_DIR / "metadata.csv")[["file_name", "total_calories"]]
-    model = build_extractor()
     print("parametre extraktora:", sum(p.numel() for p in model.parameters()))
     vectors = []
     with torch.no_grad():
         for start in range(0, len(df), batch_size):
-            batch = load_batch(df["file_name"].iloc[start:start + batch_size])
+            batch = load_batch(df["file_name"].iloc[start:start + batch_size], width, height, pad)
             vectors.append(model(batch.to(DEVICE)).cpu().numpy())
     vectors = np.concatenate(vectors)
     # kazdy priznak vo vlastnom stlpci, k nim cesta k obrazku a vystupna hodnota, index = riadok v metadata.csv
     features = pd.DataFrame(vectors, columns=[f"f{i}" for i in range(vectors.shape[1])], index=df.index)
     features["file_name"] = df["file_name"]
     features["total_calories"] = df["total_calories"]
-    features.to_pickle(FEATURES_FILE)
+    features.to_pickle(path)
     return features
 
 
-def load_features():
+def load_features(path=FEATURES_FILE):
     # subor vytvara tento skript (extract_features), nie je to cudzi pickle
-    return pd.read_pickle(FEATURES_FILE)
+    return pd.read_pickle(path)
 
 
 def feature_extraction():
     compare_parameters()
-    features = extract_features()
+    features = extract_features(build_extractor(), INPUT_WIDTH, INPUT_HEIGHT, FEATURES_FILE)
     print("dataframe:", features.shape)
     print(features.iloc[:3, [0, 1, 2, -2, -1]].round(3).to_string())
     values = features.filter(regex=r"^f\d+$").to_numpy()
@@ -577,7 +592,7 @@ SKLEARN_EXPERIMENTS = {
 
 
 class MLPModel:
-    # obal, aby sa siet dala volat ako model zo sklearn (predict v kcal)
+    # obal, aby sa siet dala volat ako model zo sklearn (predict v povodnych jednotkach)
     def __init__(self, network, scaler, y_mean, y_std):
         self.network, self.scaler, self.y_mean, self.y_std = network, scaler, y_mean, y_std
 
@@ -588,22 +603,24 @@ class MLPModel:
             return self.network(X).squeeze(1).numpy() * self.y_std + self.y_mean
 
 
-def build_mlp(input_size, hidden_layers, dropout):
+def build_mlp(input_size, hidden_layers, dropout, outputs=1):
     layers, size = [], input_size
     for neurons in hidden_layers:
         layers += [nn.Dropout(dropout), nn.Linear(size, neurons), nn.ReLU()]
         size = neurons
-    layers += [nn.Dropout(dropout), nn.Linear(size, 1)]
+    layers += [nn.Dropout(dropout), nn.Linear(size, outputs)]
     return nn.Sequential(*layers)
 
 
 def train_mlp(X_train, y_train, X_val, y_val, hidden_layers, dropout, epochs=300):
     torch.manual_seed(0)
     scaler = StandardScaler().fit(X_train)
-    y_mean, y_std = y_train.mean(), y_train.std()
+    # y moze mat aj viac stlpcov (viacvystupova regresia), kazdy sa normalizuje zvlast
+    multi = y_train.ndim > 1
+    y_mean, y_std = y_train.mean(axis=0), y_train.std(axis=0)
     X = torch.tensor(scaler.transform(X_train), dtype=torch.float32)
     y = torch.tensor((y_train - y_mean) / y_std, dtype=torch.float32)
-    network = build_mlp(X.shape[1], hidden_layers, dropout)
+    network = build_mlp(X.shape[1], hidden_layers, dropout, y_train.shape[1] if multi else 1)
     optimizer = torch.optim.Adam(network.parameters(), lr=1e-3, weight_decay=1e-4)
     loss_fn = nn.MSELoss()
     loader = DataLoader(TensorDataset(X, y), batch_size=64, shuffle=True)
@@ -620,8 +637,13 @@ def train_mlp(X_train, y_train, X_val, y_val, hidden_layers, dropout, epochs=300
             loss.backward()
             optimizer.step()
             losses.append(loss.item())
-        val_mse = metrics(y_val, model.predict(X_val))["MSE"]
-        history.append({"epoch": epoch, "train_mse": np.mean(losses) * y_std ** 2, "val_mse": val_mse})
+        prediction = model.predict(X_val)
+        if multi:
+            # premenne maju rozne jednotky, preto priemer normalizovanych MSE
+            val_mse, train_mse = np.mean(((y_val - prediction) / y_std) ** 2), np.mean(losses)
+        else:
+            val_mse, train_mse = metrics(y_val, prediction)["MSE"], np.mean(losses) * y_std ** 2
+        history.append({"epoch": epoch, "train_mse": train_mse, "val_mse": val_mse})
         if val_mse < best_val:
             best_val, best_weights, best_epoch = val_mse, copy.deepcopy(network.state_dict()), epoch
         elif epoch - best_epoch >= MLP_PATIENCE:
@@ -707,13 +729,186 @@ def transfer_learning():
     return table
 
 
+# 6. Nepovinne ulohy
+
+
+TARGETS = ["total_calories", "total_mass", "total_fat", "total_carb", "total_protein"]
+TARGET_UNITS = {"total_calories": "kcal", "total_mass": "g", "total_fat": "g", "total_carb": "g", "total_protein": "g"}
+
+
+def feature_columns(features, part):
+    return features.loc[part.index].filter(regex=r"^f\d+$").to_numpy()
+
+
+# 6.1 Filtre z prvej konvolucnej vrstvy
+
+
+def load_best_cnn():
+    # cislo najlepsej siete (najnizsia validacna chyba) ulozil cnn_experiments
+    number = int((CHECKPOINT_DIR / "best.txt").read_text())
+    settings = EXPERIMENTS[number - 1]
+    network = build_cnn(settings["channels"], settings["batch_norm"], settings["dropout"])
+    network.load_state_dict(torch.load(CHECKPOINT_DIR / f"cnn_{number}.pt", map_location="cpu", weights_only=True))
+    return network.eval()
+
+
+def plot_filters():
+    network = load_best_cnn()
+    weights = network[0].weight.detach()   # 32 filtrov x 3 kanaly RGB x 3 x 3
+    print("prva vrstva:", tuple(weights.shape))
+    # priemerna vaha kazdeho kanala: kladna = filter reaguje na tu farbu, zaporna = na jej nedostatok
+    colors = pd.DataFrame(weights.mean(dim=(2, 3)).numpy(), columns=["R", "G", "B"])
+    colors["stred - okolie"] = (weights[:, :, 1, 1] - weights.mean(dim=(2, 3))).mean(1).numpy()
+    print(colors.round(3).to_string())
+
+    rows = len(weights) // 8   # 32 filtrov pri 4 blokoch, 16 pri mensej sieti
+    fig, axes = plt.subplots(rows, 8, figsize=(12, 1.65 * rows))
+    for i, ax in enumerate(axes.flat):
+        # kazdy filter natiahnem zvlast na 0..1, inak by bol skoro cely sivy
+        f = weights[i].permute(1, 2, 0)
+        ax.imshow(((f - f.min()) / (f.max() - f.min())).numpy(), interpolation="nearest")
+        ax.set_title(f"filter {i}", fontsize=9)
+        ax.axis("off")
+    add_title(fig, "Filtre prvej konvolučnej vrstvy najlepšej CNN (3 × 3, RGB)",
+              "každý filter je normalizovaný zvlášť na rozsah 0 až 1")
+    plt.savefig(PLOTS_DIR / "filters_conv1.png", dpi=150)
+    plt.close()
+
+    # co filtre zachytia na konkretnom obrazku: vystup prvej konvolucie po BatchNorm a ReLU
+    df = prepare_data()
+    train, val, test = split_data(df)
+    images = load_images()
+    mean, std = channel_stats(images[train.index])
+    index = test.index[2]   # tanier so zelenou zeleninou, pizzou aj bielym jedlom, nech je co porovnavat
+    image = (torch.from_numpy(images[index]).permute(2, 0, 1).float() / 255 - mean.view(3, 1, 1)) / std.view(3, 1, 1)
+    with torch.no_grad():
+        maps = network[:3](image.unsqueeze(0))[0]
+    fig, axes = plt.subplots(rows, 9, figsize=(16, 1.7 * rows))
+    for ax in axes.flat:
+        ax.axis("off")
+    axes[0, 0].imshow(images[index])
+    axes[0, 0].set_title("vstup", fontsize=9)
+    for i in range(len(weights)):
+        ax = axes.flat[i + 1 + i // 8]   # prvy stlpec je vstup, filtre idu po 8 v riadku
+        ax.imshow(maps[i].numpy(), cmap="gray")
+        ax.set_title(f"filter {i}", fontsize=9)
+    add_title(fig, "Výstup prvej konvolučnej vrstvy (po BatchNorm a ReLU) pre jeden testovací obrázok",
+              "svetlé miesta = filter tam reaguje silno")
+    plt.savefig(PLOTS_DIR / "filters_maps.png", dpi=130)
+    plt.close()
+
+
+# 6.2 Transformer (ViT-B/16) ako extraktor priznakov
+
+
+def build_vit():
+    model = models.vit_b_16(weights=models.ViT_B_16_Weights.IMAGENET1K_V1)
+    # hlavu pre 1 000 tried nahradim identitou, siet vrati 768 cisel z tokenu [class]
+    model.heads = nn.Identity()
+    return model.eval().to(DEVICE)
+
+
+def transformer_regression():
+    # ViT ma pevnu velkost vstupu 224 x 224 (196 kuskov 16 x 16), skusam obrazok zuzit alebo doplnit na stvorec
+    variants = {"zúžený": (VIT_FEATURES_FILE, False), "doplnený na štvorec": (VIT_PAD_FEATURES_FILE, True)}
+    train, val, test = split_data(prepare_data())
+    parts = [("train", train), ("val", val), ("test", test)]
+    y = {name: part["total_calories"].values for name, part in parts}
+
+    rows, models_, histories, inputs = [], {}, {}, {}
+    for variant, (path, pad) in variants.items():
+        if not path.exists():
+            extract_features(build_vit(), 224, 224, path, pad=pad)
+        features = load_features(path)
+        print(f"priznaky ViT ({variant}):", features.shape)
+        X = {name: feature_columns(features, part) for name, part in parts}
+        candidates = {}
+        for hidden_layers, dropout in [((256,), 0.3), ((512, 128), 0.3)]:
+            name = f"{variant}: {describe_mlp(hidden_layers, dropout)}"
+            model, history, best_epoch = train_mlp(X["train"], y["train"], X["val"], y["val"], hidden_layers, dropout)
+            candidates[name] = model
+            histories[name] = (history, best_epoch)
+            rows.append({"model": name, "epoch (najlepsia)": f"{len(history)} ({best_epoch})", "MSE val": history["val_mse"].min()})
+        name = f"{variant}: SVR RBF, C 3"
+        candidates[name] = svr(3).fit(X["train"], y["train"])
+        rows.append({"model": name, "epoch (najlepsia)": "", "MSE val": metrics(y["val"], candidates[name].predict(X["val"]))["MSE"]})
+        for name, model in candidates.items():
+            models_[name], inputs[name] = model, X
+    for row in rows:
+        X = inputs[row["model"]]
+        for part in ["train", "test"]:
+            row.update({f"{key} {part}": value for key, value in metrics(y[part], models_[row["model"]].predict(X[part])).items()})
+    table = pd.DataFrame(rows)
+    print(table.round(3).to_string(index=False))
+
+    best = table.loc[table["MSE val"].idxmin(), "model"]
+    print("najlepsi podla validacnej chyby:", best)
+    best_mlp = min(histories, key=lambda name: histories[name][0]["val_mse"].min())
+    history, best_epoch = histories[best_mlp]
+    plot_history(history, best_epoch, f"{best_mlp}, Adam, weight decay 1e-4, EarlyStopping (patience 20)",
+                 "vit_history.png", "Priebeh trénovania MLP na príznakoch ViT-B/16")
+    X = inputs[best]
+    results = [(name, y[part], models_[best].predict(X[part])) for name, part in [("trénovacia", "train"), ("testovacia", "test")]]
+    plot_predictions(results, "vit_residuals.png", "Transformer ViT-B/16: predikcie a reziduály", f"{best}, príznaky ViT-B/16")
+
+
+# 6.3 Viacvystupova regresia
+
+
+def multi_output_regression():
+    # ostatne stlpce su tu len vystupy, vstupom ostava obrazok (jeho priznaky z EfficientNet-B0)
+    metadata = pd.read_csv(DATA_DIR / "metadata.csv")
+    features = load_features()
+    train, val, test = split_data(prepare_data())
+    X = {name: feature_columns(features, part) for name, part in [("train", train), ("val", val), ("test", test)]}
+    Y = {name: metadata.loc[part.index, TARGETS].to_numpy() for name, part in [("train", train), ("val", val), ("test", test)]}
+    print("korelacia vystupov (train):")
+    print(metadata.loc[train.index, TARGETS].corr().round(2).to_string())
+
+    # jedna siet s 5 vystupmi, kazda premenna normalizovana na priemer 0 a odchylku 1 (inak by kalorie prebili gramy)
+    model, history, best_epoch = train_mlp(X["train"], Y["train"], X["val"], Y["val"], (256,), 0.3)
+    print("epoch:", len(history), "najlepsia:", best_epoch)
+    prediction = {part: model.predict(X[part]) for part in ["train", "test"]}
+    rows = []
+    for j, target in enumerate(TARGETS):
+        row = {"premenna": target, "jednotka": TARGET_UNITS[target]}
+        for part in ["train", "test"]:
+            row.update({f"{key} {part}": value for key, value in metrics(Y[part][:, j], prediction[part][:, j]).items()})
+        # chyba v pomere k typickej hodnote, aby sa dali porovnat premenne s roznymi jednotkami
+        row["RMSE test / odchylka"] = row["RMSE test"] / Y["test"][:, j].std()
+        rows.append(row)
+    print(pd.DataFrame(rows).round(3).to_string(index=False))
+
+    plot_history(history, best_epoch, "MLP 256, dropout 0.3, 5 výstupov, Adam, EarlyStopping (patience 20)",
+                 "multi_history.png", "Priebeh trénovania viacvýstupovej MLP",
+                 ylabel="priemer normalizovaných MSE piatich premenných")
+
+    fig, axes = plt.subplots(1, 5, figsize=(20, 4.6))
+    for j, (ax, target) in enumerate(zip(axes, TARGETS)):
+        y_true, y_pred = Y["test"][:, j], prediction["test"][:, j]
+        limit = max(y_true.max(), y_pred.max()) * 1.05
+        ax.scatter(y_true, y_pred, s=5, alpha=0.4)
+        ax.plot([0, limit], [0, limit], color="red", linestyle="--")
+        ax.set_xlim(0, limit)
+        ax.set_ylim(0, limit)
+        ax.set_xlabel(f"skutočné ({TARGET_UNITS[target]})")
+        ax.set_ylabel(f"predikované ({TARGET_UNITS[target]})")
+        ax.set_title(f"{target}, R² {rows[j]['R2 test']:.3f}")
+    add_title(fig, "Viacvýstupová MLP: predikcia vs skutočnosť na testovacej množine")
+    plt.savefig(PLOTS_DIR / "multi_predictions.png", dpi=150)
+    plt.close()
+
+
 if __name__ == "__main__":
     steps = [("1. Priprava dat", explore_data),
              ("1.2 Rozdelenie a generator", check_split),
              ("2. Vlastna CNN", cnn_experiments),
              ("3. Extrakcia priznakov", feature_extraction),
              ("4. Zhlukovanie", cluster_features),
-             ("5. Transfer learning", transfer_learning)]
+             ("5. Transfer learning", transfer_learning),
+             ("6.1 Filtre CNN", plot_filters),
+             ("6.2 Transformer", transformer_regression),
+             ("6.3 Viacvystupova regresia", multi_output_regression)]
     for title, step in steps:
         print(f"\n\n########## {title} ##########")
         step()

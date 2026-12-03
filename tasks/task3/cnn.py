@@ -98,13 +98,13 @@ def train_cnn(settings, loaders, y_mean, y_std, checkpoint):
     return network, pd.DataFrame(history), best_epoch
 
 
-def plot_history(history, best_epoch, settings, filename, title):
+def plot_history(history, best_epoch, settings, filename, title, ylabel="MSE (kcal²)"):
     fig, ax = plt.subplots(figsize=(9, 4.5))
     ax.plot(history["epoch"], history["train_mse"], label="trénovacia")
     ax.plot(history["epoch"], history["val_mse"], label="validačná")
     ax.axvline(best_epoch, color="gray", linestyle="--", label=f"najlepšia epocha ({best_epoch})")
     ax.set_xlabel("epocha")
-    ax.set_ylabel("MSE (kcal²)")
+    ax.set_ylabel(ylabel)
     ax.set_ylim(0, history[["train_mse", "val_mse"]].iloc[1:].max().max() * 1.05)
     ax.legend()
     add_title(fig, title, settings)
@@ -116,12 +116,13 @@ def plot_predictions(results, filename, title, subtitle):
     # results: [(nazov mnoziny, skutocne, predikovane)], vlavo predikcia vs skutocnost, v strede rezidualy, vpravo histogram
     fig, axes = plt.subplots(len(results), 3, figsize=(15, 4.3 * len(results)))
     limit = max(max(y.max(), p.max()) for _, y, p in results) * 1.05
+    low = min(0, min(p.min() for _, _, p in results))   # aby boli vidno aj pripadne zaporne predikcie
     for row, (name, y, prediction) in zip(axes, results):
         residuals = y - prediction
         row[0].scatter(y, prediction, s=5, alpha=0.4)
-        row[0].plot([0, limit], [0, limit], color="red", linestyle="--")
-        row[0].set_xlim(0, limit)
-        row[0].set_ylim(0, limit)
+        row[0].plot([low, limit], [low, limit], color="red", linestyle="--")
+        row[0].set_xlim(low, limit)
+        row[0].set_ylim(low, limit)
         row[0].set_xlabel("skutočné kalórie (kcal)")
         row[0].set_ylabel("predikované kalórie (kcal)")
         row[0].set_title(f"{name}: predikcia vs skutočnosť, R² {r2_score(y, prediction):.3f}")
@@ -170,6 +171,7 @@ def cnn_experiments():
     network, history, best_epoch, loaders = runs[best]
     settings = describe(EXPERIMENTS[best])
     print("najlepsia:", best + 1, settings)
+    (CHECKPOINT_DIR / "best.txt").write_text(str(best + 1))   # cislo najlepsej siete pre nepovinne ulohy
     plot_history(history, best_epoch, settings, "cnn_history.png",
                  f"Priebeh trénovania najlepšej CNN (ReduceLROnPlateau, EarlyStopping s patience {PATIENCE})")
     results = [(name, y[part], predict(network, loaders[key]) * y_std + y_mean)

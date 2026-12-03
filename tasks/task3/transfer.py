@@ -38,7 +38,7 @@ SKLEARN_EXPERIMENTS = {
 
 
 class MLPModel:
-    # obal, aby sa siet dala volat ako model zo sklearn (predict v kcal)
+    # obal, aby sa siet dala volat ako model zo sklearn (predict v povodnych jednotkach)
     def __init__(self, network, scaler, y_mean, y_std):
         self.network, self.scaler, self.y_mean, self.y_std = network, scaler, y_mean, y_std
 
@@ -49,22 +49,24 @@ class MLPModel:
             return self.network(X).squeeze(1).numpy() * self.y_std + self.y_mean
 
 
-def build_mlp(input_size, hidden_layers, dropout):
+def build_mlp(input_size, hidden_layers, dropout, outputs=1):
     layers, size = [], input_size
     for neurons in hidden_layers:
         layers += [nn.Dropout(dropout), nn.Linear(size, neurons), nn.ReLU()]
         size = neurons
-    layers += [nn.Dropout(dropout), nn.Linear(size, 1)]
+    layers += [nn.Dropout(dropout), nn.Linear(size, outputs)]
     return nn.Sequential(*layers)
 
 
 def train_mlp(X_train, y_train, X_val, y_val, hidden_layers, dropout, epochs=300):
     torch.manual_seed(0)
     scaler = StandardScaler().fit(X_train)
-    y_mean, y_std = y_train.mean(), y_train.std()
+    # y moze mat aj viac stlpcov (viacvystupova regresia), kazdy sa normalizuje zvlast
+    multi = y_train.ndim > 1
+    y_mean, y_std = y_train.mean(axis=0), y_train.std(axis=0)
     X = torch.tensor(scaler.transform(X_train), dtype=torch.float32)
     y = torch.tensor((y_train - y_mean) / y_std, dtype=torch.float32)
-    network = build_mlp(X.shape[1], hidden_layers, dropout)
+    network = build_mlp(X.shape[1], hidden_layers, dropout, y_train.shape[1] if multi else 1)
     optimizer = torch.optim.Adam(network.parameters(), lr=1e-3, weight_decay=1e-4)
     loss_fn = nn.MSELoss()
     loader = DataLoader(TensorDataset(X, y), batch_size=64, shuffle=True)
@@ -81,8 +83,13 @@ def train_mlp(X_train, y_train, X_val, y_val, hidden_layers, dropout, epochs=300
             loss.backward()
             optimizer.step()
             losses.append(loss.item())
-        val_mse = metrics(y_val, model.predict(X_val))["MSE"]
-        history.append({"epoch": epoch, "train_mse": np.mean(losses) * y_std ** 2, "val_mse": val_mse})
+        prediction = model.predict(X_val)
+        if multi:
+            # premenne maju rozne jednotky, preto priemer normalizovanych MSE
+            val_mse, train_mse = np.mean(((y_val - prediction) / y_std) ** 2), np.mean(losses)
+        else:
+            val_mse, train_mse = metrics(y_val, prediction)["MSE"], np.mean(losses) * y_std ** 2
+        history.append({"epoch": epoch, "train_mse": train_mse, "val_mse": val_mse})
         if val_mse < best_val:
             best_val, best_weights, best_epoch = val_mse, copy.deepcopy(network.state_dict()), epoch
         elif epoch - best_epoch >= MLP_PATIENCE:
