@@ -26,6 +26,7 @@ from threadpoolctl import threadpool_limits
 
 
 
+
 # 1. Priprava dat
 
 
@@ -277,7 +278,7 @@ def metrics(y, prediction):
     return {"MSE": mse, "MAE": mean_absolute_error(y, prediction), "RMSE": mse ** 0.5, "R2": r2_score(y, prediction)}
 
 
-def train_cnn(settings, loaders, y_mean, y_std, checkpoint):
+def train_cnn(settings, loaders, y_mean, y_std, checkpoint, max_epochs=MAX_EPOCHS, patience=PATIENCE, use_scheduler=True):
     torch.manual_seed(0)
     network = build_cnn(settings["channels"], settings["batch_norm"], settings["dropout"]).to(DEVICE)
     optimizer = torch.optim.Adam(network.parameters(), lr=settings["lr"])
@@ -287,7 +288,7 @@ def train_cnn(settings, loaders, y_mean, y_std, checkpoint):
 
     history = []
     best_val, best_weights, best_epoch = float("inf"), None, 0
-    for epoch in range(1, MAX_EPOCHS + 1):
+    for epoch in range(1, max_epochs + 1):
         network.train()
         losses = []
         for X, y in loaders["train"]:
@@ -300,13 +301,14 @@ def train_cnn(settings, loaders, y_mean, y_std, checkpoint):
             losses.append(loss.item())
         val_prediction = predict(network, loaders["val"]) * y_std + y_mean
         val_mse = mean_squared_error(loaders["val"].dataset.calories.numpy(), val_prediction)
-        scheduler.step(val_mse)
+        if use_scheduler:
+            scheduler.step(val_mse)
         # trenovacia chyba je priemer cez davky pocas epochy (s dropoutom a augmentaciou), prepocitana na kcal^2
         history.append({"epoch": epoch, "train_mse": np.mean(losses) * y_std ** 2, "val_mse": val_mse})
         if val_mse < best_val:
             best_val, best_weights, best_epoch = val_mse, copy.deepcopy(network.state_dict()), epoch
             torch.save(best_weights, checkpoint)   # checkpoint najlepsich vah
-        elif epoch - best_epoch >= PATIENCE:
+        elif epoch - best_epoch >= patience:
             break   # EarlyStopping
     network.load_state_dict(best_weights)
     return network, pd.DataFrame(history), best_epoch
@@ -353,6 +355,27 @@ def plot_predictions(results, filename, title, subtitle):
     add_title(fig, title, subtitle)
     plt.savefig(PLOTS_DIR / filename, dpi=150)
     plt.close()
+
+
+# prve pokusy pred pridanim ReduceLROnPlateau: (cislo siete, max. epoch, patience), konstantna rychlost ucenia
+FIRST_ATTEMPTS = [(3, 80, 10), (6, 80, 10), (2, 100, 20)]
+
+
+def first_attempts():
+    train, val, test = split_data(prepare_data())
+    images = load_images()
+    y_mean, y_std = train["total_calories"].mean(), train["total_calories"].std()
+    for number, max_epochs, patience in FIRST_ATTEMPTS:
+        settings = EXPERIMENTS[number - 1]
+        loaders = make_loaders(train, val, test, images, augment=settings["augment"])
+        _, history, best_epoch = train_cnn(settings, loaders, y_mean, y_std, CHECKPOINT_DIR / f"first_{number}.pt",
+                                           max_epochs, patience, use_scheduler=False)
+        peak = history.loc[history["val_mse"].idxmax()]
+        print(f"siet c. {number}, patience {patience}: {len(history)} epoch, najlepsia epocha {best_epoch},"
+              f" najnizsia val MSE {history['val_mse'].min():.0f}, najvyssia {peak['val_mse']:.0f} v epoche {peak['epoch']:.0f}")
+    # posledny je siet c. 2 s patience 20, na nej je skakanie validacnej chyby najlepsie vidiet
+    plot_history(history, best_epoch, describe(settings) + ", konštantná rýchlosť učenia", "cnn_no_scheduler.png",
+                 "Sieť č. 2 bez ReduceLROnPlateau (EarlyStopping s patience 20)")
 
 
 def cnn_experiments():
@@ -738,7 +761,6 @@ def transfer_learning():
 # 6. Nepovinne ulohy
 
 
-
 TARGETS = ["total_calories", "total_mass", "total_fat", "total_carb", "total_protein"]
 TARGET_UNITS = {"total_calories": "kcal", "total_mass": "g", "total_fat": "g", "total_carb": "g", "total_protein": "g"}
 
@@ -961,7 +983,8 @@ def own_photos():
 if __name__ == "__main__":
     steps = [("1. Priprava dat", explore_data),
              ("1.2 Rozdelenie a generator", check_split),
-             ("2. Vlastna CNN", cnn_experiments),
+             ("2.1 Prve pokusy CNN (bez ReduceLROnPlateau)", first_attempts),
+             ("2.2 Vlastna CNN", cnn_experiments),
              ("3. Extrakcia priznakov", feature_extraction),
              ("4. Zhlukovanie", cluster_features),
              ("5. Transfer learning", transfer_learning),
