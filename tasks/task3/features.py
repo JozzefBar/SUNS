@@ -52,13 +52,18 @@ def pad_to_square(image):
     return square
 
 
+def to_batch(images, width, height):
+    # zoznam obrazkov PIL -> zmenseny a ImageNet normalizovany tenzor N x 3 x V x S
+    images = [np.asarray(image.resize((width, height), Image.BILINEAR)) for image in images]
+    batch = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
+    return (batch - IMAGENET_MEAN) / IMAGENET_STD
+
+
 def load_batch(names, width, height, pad=False):
     images = [Image.open(DATA_DIR / name).convert("RGB") for name in names]
     if pad:
         images = [pad_to_square(image) for image in images]
-    images = [np.asarray(image.resize((width, height), Image.BILINEAR)) for image in images]
-    batch = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
-    return (batch - IMAGENET_MEAN) / IMAGENET_STD
+    return to_batch(images, width, height)
 
 
 def extract_features(model, width, height, path, pad=False, batch_size=32):

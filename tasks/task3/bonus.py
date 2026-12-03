@@ -1,13 +1,15 @@
 import numpy as np
+from PIL import Image, ImageOps
 import pandas as pd
 import matplotlib.pyplot as plt
 import torch
 from torch import nn
 from torchvision import models
 
-from preprocessing import DATA_DIR, DEVICE, PLOTS_DIR, add_title, channel_stats, load_images, prepare_data, split_data
+from preprocessing import DATA_DIR, DEVICE, IMAGE_HEIGHT, IMAGE_WIDTH, PLOTS_DIR, TASK_DIR, add_title, channel_stats, load_images, prepare_data, split_data
 from cnn import CHECKPOINT_DIR, EXPERIMENTS, build_cnn, metrics, plot_history, plot_predictions
-from features import VIT_FEATURES_FILE, VIT_PAD_FEATURES_FILE, extract_features, load_features
+from features import (INPUT_HEIGHT, INPUT_WIDTH, VIT_FEATURES_FILE, VIT_PAD_FEATURES_FILE, build_extractor,
+                      extract_features, load_features, to_batch)
 from transfer import describe_mlp, svr, train_mlp
 
 TARGETS = ["total_calories", "total_mass", "total_fat", "total_carb", "total_protein"]
@@ -177,7 +179,60 @@ def multi_output_regression():
     plt.close()
 
 
+# 6.4 Vlastne fotky jedal
+
+
+def load_own_photos():
+    photos = []
+    for path in sorted((TASK_DIR / "photos").glob("*.jp*g")):
+        # otocenie podla EXIF (fotka z mobilu), fotky na vysku otocim na sirku ako v datasete (4:3)
+        image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        if image.height > image.width:
+            image = image.rotate(90, expand=True)
+        photos.append((path.name, image))
+    return photos
+
+
+def own_photos():
+    photos = load_own_photos()
+    print("vlastnych fotiek:", len(photos))
+    train, val, test = split_data(prepare_data())
+
+    # vlastna CNN: rovnake zmensenie a normalizacia ako pri trenovani
+    network = load_best_cnn()
+    mean, std = channel_stats(load_images()[train.index])
+    small = np.stack([np.asarray(image.resize((IMAGE_WIDTH, IMAGE_HEIGHT), Image.BILINEAR)) for _, image in photos])
+    X = (torch.from_numpy(small).permute(0, 3, 1, 2).float() / 255 - mean.view(1, 3, 1, 1)) / std.view(1, 3, 1, 1)
+    y_mean, y_std = train["total_calories"].mean(), train["total_calories"].std()
+    with torch.no_grad():
+        cnn_prediction = network(X).squeeze(1).numpy() * y_std + y_mean
+
+    # najlepsi model z casti 5: MLP 256 na priznakoch EfficientNet-B0 (natrenuje sa znova, je deterministicky)
+    features = load_features()
+    model, _, _ = train_mlp(feature_columns(features, train), train["total_calories"].values,
+                            feature_columns(features, val), val["total_calories"].values, (256,), 0.3)
+    with torch.no_grad():
+        vectors = build_extractor()(to_batch([image for _, image in photos], INPUT_WIDTH, INPUT_HEIGHT).to(DEVICE)).cpu().numpy()
+    mlp_prediction = model.predict(vectors)
+
+    table = pd.DataFrame({"fotka": [name for name, _ in photos], "CNN (kcal)": cnn_prediction,
+                          "EfficientNet + MLP (kcal)": mlp_prediction})
+    print(table.round(0).to_string(index=False))
+    print(f"priemer datasetu (train): {y_mean:.0f} kcal")
+
+    fig, axes = plt.subplots(2, (len(photos) + 1) // 2, figsize=(4 * ((len(photos) + 1) // 2), 7.8))
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, (name, image), cnn, mlp in zip(axes.flat, photos, cnn_prediction, mlp_prediction):
+        ax.imshow(image.resize((IMAGE_WIDTH * 2, IMAGE_HEIGHT * 2)))
+        ax.set_title(f"{name}\nCNN {cnn:.0f} kcal, MLP {mlp:.0f} kcal", fontsize=10)
+    add_title(fig, "Vlastné fotky jedál a predikcie oboch modelov")
+    plt.savefig(PLOTS_DIR / "own_photos.png", dpi=130)
+    plt.close()
+
+
 if __name__ == "__main__":
     plot_filters()
     transformer_regression()
     multi_output_regression()
+    own_photos()

@@ -11,7 +11,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader, Dataset, TensorDataset
 from torchvision import models
-from PIL import Image
+from PIL import Image, ImageOps
 from sklearn.cluster import KMeans
 from sklearn.compose import TransformedTargetRegressor
 from sklearn.decomposition import PCA
@@ -22,6 +22,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVR
 from threadpoolctl import threadpool_limits
+
 
 
 
@@ -444,13 +445,18 @@ def pad_to_square(image):
     return square
 
 
+def to_batch(images, width, height):
+    # zoznam obrazkov PIL -> zmenseny a ImageNet normalizovany tenzor N x 3 x V x S
+    images = [np.asarray(image.resize((width, height), Image.BILINEAR)) for image in images]
+    batch = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
+    return (batch - IMAGENET_MEAN) / IMAGENET_STD
+
+
 def load_batch(names, width, height, pad=False):
     images = [Image.open(DATA_DIR / name).convert("RGB") for name in names]
     if pad:
         images = [pad_to_square(image) for image in images]
-    images = [np.asarray(image.resize((width, height), Image.BILINEAR)) for image in images]
-    batch = torch.from_numpy(np.stack(images)).permute(0, 3, 1, 2).float() / 255
-    return (batch - IMAGENET_MEAN) / IMAGENET_STD
+    return to_batch(images, width, height)
 
 
 def extract_features(model, width, height, path, pad=False, batch_size=32):
@@ -732,6 +738,7 @@ def transfer_learning():
 # 6. Nepovinne ulohy
 
 
+
 TARGETS = ["total_calories", "total_mass", "total_fat", "total_carb", "total_protein"]
 TARGET_UNITS = {"total_calories": "kcal", "total_mass": "g", "total_fat": "g", "total_carb": "g", "total_protein": "g"}
 
@@ -899,6 +906,58 @@ def multi_output_regression():
     plt.close()
 
 
+# 6.4 Vlastne fotky jedal
+
+
+def load_own_photos():
+    photos = []
+    for path in sorted((TASK_DIR / "photos").glob("*.jp*g")):
+        # otocenie podla EXIF (fotka z mobilu), fotky na vysku otocim na sirku ako v datasete (4:3)
+        image = ImageOps.exif_transpose(Image.open(path)).convert("RGB")
+        if image.height > image.width:
+            image = image.rotate(90, expand=True)
+        photos.append((path.name, image))
+    return photos
+
+
+def own_photos():
+    photos = load_own_photos()
+    print("vlastnych fotiek:", len(photos))
+    train, val, test = split_data(prepare_data())
+
+    # vlastna CNN: rovnake zmensenie a normalizacia ako pri trenovani
+    network = load_best_cnn()
+    mean, std = channel_stats(load_images()[train.index])
+    small = np.stack([np.asarray(image.resize((IMAGE_WIDTH, IMAGE_HEIGHT), Image.BILINEAR)) for _, image in photos])
+    X = (torch.from_numpy(small).permute(0, 3, 1, 2).float() / 255 - mean.view(1, 3, 1, 1)) / std.view(1, 3, 1, 1)
+    y_mean, y_std = train["total_calories"].mean(), train["total_calories"].std()
+    with torch.no_grad():
+        cnn_prediction = network(X).squeeze(1).numpy() * y_std + y_mean
+
+    # najlepsi model z casti 5: MLP 256 na priznakoch EfficientNet-B0 (natrenuje sa znova, je deterministicky)
+    features = load_features()
+    model, _, _ = train_mlp(feature_columns(features, train), train["total_calories"].values,
+                            feature_columns(features, val), val["total_calories"].values, (256,), 0.3)
+    with torch.no_grad():
+        vectors = build_extractor()(to_batch([image for _, image in photos], INPUT_WIDTH, INPUT_HEIGHT).to(DEVICE)).cpu().numpy()
+    mlp_prediction = model.predict(vectors)
+
+    table = pd.DataFrame({"fotka": [name for name, _ in photos], "CNN (kcal)": cnn_prediction,
+                          "EfficientNet + MLP (kcal)": mlp_prediction})
+    print(table.round(0).to_string(index=False))
+    print(f"priemer datasetu (train): {y_mean:.0f} kcal")
+
+    fig, axes = plt.subplots(2, (len(photos) + 1) // 2, figsize=(4 * ((len(photos) + 1) // 2), 7.8))
+    for ax in axes.flat:
+        ax.axis("off")
+    for ax, (name, image), cnn, mlp in zip(axes.flat, photos, cnn_prediction, mlp_prediction):
+        ax.imshow(image.resize((IMAGE_WIDTH * 2, IMAGE_HEIGHT * 2)))
+        ax.set_title(f"{name}\nCNN {cnn:.0f} kcal, MLP {mlp:.0f} kcal", fontsize=10)
+    add_title(fig, "Vlastné fotky jedál a predikcie oboch modelov")
+    plt.savefig(PLOTS_DIR / "own_photos.png", dpi=130)
+    plt.close()
+
+
 if __name__ == "__main__":
     steps = [("1. Priprava dat", explore_data),
              ("1.2 Rozdelenie a generator", check_split),
@@ -908,7 +967,8 @@ if __name__ == "__main__":
              ("5. Transfer learning", transfer_learning),
              ("6.1 Filtre CNN", plot_filters),
              ("6.2 Transformer", transformer_regression),
-             ("6.3 Viacvystupova regresia", multi_output_regression)]
+             ("6.3 Viacvystupova regresia", multi_output_regression),
+             ("6.4 Vlastne fotky", own_photos)]
     for title, step in steps:
         print(f"\n\n########## {title} ##########")
         step()
